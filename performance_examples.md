@@ -167,6 +167,54 @@ ORDER BY indexrelname;
 
 `idx_scan` counts how many times each index was used since statistics were last reset. An index that stays at 0 under real load is a candidate for removal, but check the other queries first. `customers.email` has two indexes: `customers_email_key`, created by the `UNIQUE` constraint, and `idx_customers_email` from `indexes.sql`. The second one is redundant and can be dropped.
 
+## 10. Scan types and the speedup from indexing
+
+The planner picks a scan type from how many rows the query matches and which columns it returns. All of these use the same `idx_orders_order_date` index from `indexes.sql`:
+
+| Scan type | Chosen when | What it does |
+|---|---|---|
+| **Seq Scan** | Most rows match, or no index fits the filter | Reads every page of the table and checks each row |
+| **Index Scan** | A few rows, often with `ORDER BY ... LIMIT` on the indexed column | Walks the index and fetches each matching row from the table, one at a time |
+| **Bitmap Index Scan** + **Bitmap Heap Scan** | A medium number of rows | Reads the index into a bitmap of matching pages, then reads those pages in physical order |
+| **Index Only Scan** | Every selected column is in the index and the table has been `VACUUM`ed | Answers from the index alone. `Heap Fetches: 0` means no table reads |
+
+Queries used in the table below:
+
+```sql
+-- Bitmap or Seq Scan: one month
+SELECT * FROM orders WHERE order_date >= '2026-06-01' AND order_date < '2026-07-01';
+
+-- Index Scan: the first 10 rows of a one-day range, in order
+SELECT * FROM orders
+WHERE order_date >= '2026-11-30' AND order_date < '2026-12-01'
+ORDER BY order_date LIMIT 10;
+
+-- Index Only Scan: only the indexed column is selected
+SELECT order_date FROM orders
+WHERE order_date >= '2026-06-01' AND order_date < '2026-07-01';
+```
+
+Run `VACUUM ANALYZE orders;` before measuring, so the visibility map is current and index-only scans can run.
+
+| Query | Without indexes | With indexes | Plan with indexes |
+|---|---|---|---|
+| Customer 42, `SELECT *` (4 rows) | Seq Scan, **6.8 ms** | **0.04 ms** | Bitmap Heap Scan |
+| 1 day, `SELECT *` (264 rows) | Seq Scan, **8.3 ms** | **1.0 ms** | Bitmap Heap Scan |
+| 1 month, `SELECT *` (8,323 rows) | Seq Scan, **9.3 ms** | **3.1 ms** | Bitmap Heap Scan |
+| 6 months, `SELECT *` (50,334 rows) | Seq Scan, **10.5 ms** | **9.9 ms** | Seq Scan (no real gain) |
+| 1 day, `ORDER BY order_date LIMIT 10` | Seq Scan + full sort, **8.1 ms** | **0.04 ms** | Index Scan |
+| 1 month, `SELECT order_date` | Seq Scan, **14.5 ms** | **1.2 ms** | Index Only Scan |
+| 6 months, `SELECT order_date` (50,334 rows) | Seq Scan, **11.4 ms** | **7.2 ms** | Index Only Scan (small gain) |
+
+What to notice:
+
+- **Seq Scan is not always bad.** Over six months, half the table matches. The planner keeps the Seq Scan even with the index, and the timing barely changes.
+- **The one-day query uses a bitmap, not an Index Scan.** Only 264 rows match, but they sit on 223 different table pages. A plain Index Scan would jump between pages for each row. The Index Scan wins when the result is small *and* the order matches the index, as with `LIMIT`.
+- **Index Only Scan is the cheapest when it applies.** It skips the table entirely, so it needs both a covering column list and `VACUUM`. Without `VACUUM`, `Heap Fetches` counts the rows that still need a table lookup, and the gain shrinks.
+- **Timings are from one local run.** Run the queries a few times and compare the plan types first, then the times.
+
+To see a plain Index Scan, the row estimate must be small enough that the planner prefers it. If you use a different date range, check `min(order_date)` and `max(order_date)` first.
+
 ## Resetting between experiments
 
 `drop_indexes.sql` removes the indexes from `indexes.sql` and the experimental indexes created in Sections 3, 4, and 6, so you can compare before and after without reseeding:
